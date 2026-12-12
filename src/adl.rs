@@ -305,15 +305,8 @@ impl Drop for Adl {
     }
 }
 
-/// Switch the LG monitor's input through the AMD driver.
-///
-/// `Ok(None)`: AMD's driver is not available here, use another route.
-/// `Ok(Some(text))`: sent. `Err`: the driver is there but the LG could not be switched.
-pub fn set_lg_input(value: u16) -> Result<Option<String>> {
-    let adl = match Adl::open() {
-        Ok(a) => a,
-        Err(AdlError::Unavailable(_)) => return Ok(None),
-    };
+/// Send one VCP write to the LG display(s) the AMD driver sees.
+fn send_to_lg(adl: &Adl, source: u8, code: u8, value: u16) -> Result<String> {
     let displays = adl.displays()?;
     let lgs: Vec<&AdlDisplay> = displays.iter().filter(|d| is_lg(d)).collect();
     if lgs.is_empty() {
@@ -321,16 +314,45 @@ pub fn set_lg_input(value: u16) -> Result<Option<String>> {
             .iter()
             .map(|d| format!("{} ({})", d.name, d.edid_maker.as_deref().unwrap_or("no EDID")))
             .collect();
-        bail!("the AMD driver sees no LG display (it sees: {})", if seen.is_empty() { "none".into() } else { seen.join(", ") });
+        bail!(
+            "the AMD driver sees no LG display (it sees: {})",
+            if seen.is_empty() { "none".into() } else { seen.join(", ") }
+        );
     }
     let mut errors = Vec::new();
     for d in lgs {
-        match adl.set_vcp(d, lg::LG_SOURCE_ADDRESS, lg::VCP_LG_INPUT, value) {
-            Ok(()) => return Ok(Some(format!("sent through the AMD driver to {}", d.name))),
+        match adl.set_vcp(d, source, code, value) {
+            Ok(()) => {
+                return Ok(format!(
+                    "AMD driver, host address 0x{source:02x}, to {} (adapter {}, display {})",
+                    d.name, d.adapter, d.display
+                ));
+            }
             Err(e) => errors.push(format!("adapter {} display {}: {e}", d.adapter, d.display)),
         }
     }
     Err(anyhow!("the AMD driver refused the command ({})", errors.join("; ")))
+}
+
+/// Switch the LG monitor's input through the AMD driver.
+///
+/// `Ok(None)`: AMD's driver is not available here, use another route.
+/// `Ok(Some(route))`: sent. `Err`: the driver is there but the LG could not be switched.
+pub fn set_lg_input(value: u16) -> Result<Option<String>> {
+    let adl = match Adl::open() {
+        Ok(a) => a,
+        Err(AdlError::Unavailable(_)) => return Ok(None),
+    };
+    send_to_lg(&adl, lg::LG_SOURCE_ADDRESS, lg::VCP_LG_INPUT, value).map(Some)
+}
+
+/// Diagnostics: write any VCP feature to the LG display through the AMD driver
+/// with the given host address (for example brightness with 0x51 to prove the route works).
+pub fn write_vcp(source: u8, code: u8, value: u16) -> Result<String> {
+    match Adl::open() {
+        Ok(adl) => send_to_lg(&adl, source, code, value),
+        Err(AdlError::Unavailable(why)) => bail!("AMD driver not usable: {why}"),
+    }
 }
 
 /// What the AMD driver sees, as text for `unbutton diagnose`.

@@ -40,50 +40,57 @@ where
     Ok(())
 }
 
-pub fn set_input(d: &mut Display, value: u16) -> Result<()> {
+/// Send LG's input command once. Returns a short description of the route used.
+fn send_once(d: &mut Display, value: u16) -> Result<String> {
     use ddc_hi::Handle;
 
-    // Writes can be dropped without an error, and setting the same input
-    // twice is harmless, so each write goes out twice.
-    for i in 0..2 {
-        if i > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    match &mut d.handle {
+        #[cfg(target_os = "macos")]
+        Handle::MacOS(monitor) => {
+            monitor.set_vcp_feature_with_source(LG_SOURCE_ADDRESS, VCP_LG_INPUT, value)?;
+            Ok("host address 0x50".into())
         }
-        match &mut d.handle {
-            #[cfg(target_os = "macos")]
-            Handle::MacOS(monitor) => {
-                monitor.set_vcp_feature_with_source(LG_SOURCE_ADDRESS, VCP_LG_INPUT, value)?
-            }
-            #[cfg(target_os = "linux")]
-            Handle::I2cDevice(ddc) => write_i2c(
-                ddc.inner_mut(),
-                &set_vcp_packet(LG_SOURCE_ADDRESS, VCP_LG_INPUT, value),
-            )?,
-            #[cfg(windows)]
-            Handle::Nvapi(ddc) => write_i2c(
-                ddc.inner_mut(),
-                &set_vcp_packet(LG_SOURCE_ADDRESS, VCP_LG_INPUT, value),
-            )?,
-            // Windows with an AMD GPU: send the raw packet through AMD's driver,
-            // which (unlike the Windows monitor API) allows host address 0x50.
-            #[cfg(windows)]
-            Handle::WinApi(monitor) => match crate::adl::set_lg_input(value)? {
-                Some(_) => {}
-                None => {
-                    use ddc_hi::Ddc;
-                    monitor.set_vcp_feature(VCP_LG_INPUT, value)?
-                }
-            },
-            // The Windows Monitor Configuration API cannot change the source
-            // address. Sending 0xF4 the standard way works on some LG models.
-            #[allow(unreachable_patterns)]
-            handle => {
+        #[cfg(target_os = "linux")]
+        Handle::I2cDevice(ddc) => {
+            write_i2c(ddc.inner_mut(), &set_vcp_packet(LG_SOURCE_ADDRESS, VCP_LG_INPUT, value))?;
+            Ok("host address 0x50".into())
+        }
+        #[cfg(windows)]
+        Handle::Nvapi(ddc) => {
+            write_i2c(ddc.inner_mut(), &set_vcp_packet(LG_SOURCE_ADDRESS, VCP_LG_INPUT, value))?;
+            Ok("host address 0x50 via the NVIDIA driver".into())
+        }
+        // Windows with an AMD GPU: send the raw packet through AMD's driver,
+        // which (unlike the Windows monitor API) allows host address 0x50.
+        #[cfg(windows)]
+        Handle::WinApi(monitor) => match crate::adl::set_lg_input(value)? {
+            Some(route) => Ok(route),
+            None => {
                 use ddc_hi::Ddc;
-                handle.set_vcp_feature(VCP_LG_INPUT, value)?
+                monitor.set_vcp_feature(VCP_LG_INPUT, value)?;
+                Ok("Windows monitor API, host address 0x51 (no AMD driver found; LG may ignore this)".into())
             }
+        },
+        // Anything else: send 0xF4 the standard way. Works on some LG models.
+        #[allow(unreachable_patterns)]
+        handle => {
+            use ddc_hi::Ddc;
+            handle.set_vcp_feature(VCP_LG_INPUT, value)?;
+            Ok("standard host address 0x51".into())
         }
     }
-    Ok(())
+}
+
+/// Switch an LG monitor to the given input value. Returns the route used.
+pub fn set_input(d: &mut Display, value: u16) -> Result<String> {
+    // The first send decides success or failure.
+    let route = send_once(d, value)?;
+    // Writes can occasionally be dropped, and setting the same input twice is
+    // harmless, so send again. This one is best-effort: if the first send
+    // already moved the screen away, the display may be gone and this fails.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let _ = send_once(d, value);
+    Ok(route)
 }
 
 #[cfg(test)]

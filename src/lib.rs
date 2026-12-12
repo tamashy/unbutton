@@ -290,10 +290,14 @@ pub fn describe_current(d: &mut Display, table: &BTreeMap<String, u16>) -> Strin
     }
 }
 
-pub fn set_input(d: &mut Display, method: Method, value: u16) -> Result<()> {
+/// Switch the input. Returns which route was used, for the status message.
+pub fn set_input(d: &mut Display, method: Method, value: u16) -> Result<String> {
     with_retry(|| match method {
         Method::Lg => lg::set_input(d, value),
-        _ => Ok(d.handle.set_vcp_feature(VCP_INPUT_SOURCE, value)?),
+        _ => {
+            d.handle.set_vcp_feature(VCP_INPUT_SOURCE, value)?;
+            Ok("standard input command".into())
+        }
     })
 }
 
@@ -351,9 +355,10 @@ pub fn switch(config: &Config, selector: Option<&str>, requested: Method, input:
     let method = effective_method(requested, &d);
     let table = input_table(method, config);
     let value = parse_input(input, &table)?;
-    set_input(&mut d, method, value).with_context(|| format!("failed to switch {}", display_label(&d)))?;
+    let route = set_input(&mut d, method, value)
+        .with_context(|| format!("failed to switch {}", display_label(&d)))?;
     Ok(format!(
-        "{}: switched to {} ({:?} method)",
+        "{}: switched to {} ({:?} method, {route})",
         display_label(&d),
         input_name(value, &table),
         method
