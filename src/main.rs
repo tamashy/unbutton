@@ -42,6 +42,8 @@ enum Command {
     Inputs,
     /// Print where the config file is read from.
     ConfigPath,
+    /// Print a hardware report (graphics, monitors, DDC replies) for troubleshooting.
+    Diagnose,
     /// Diagnostics: read (and optionally write) any VCP feature code.
     #[command(hide = true)]
     Vcp { code: String, value: Option<u16> },
@@ -65,6 +67,32 @@ fn main() -> Result<()> {
                 // The current input is always read via the standard feature.
                 let current = describe_current(&mut d, &standard);
                 println!("{}: {}  method: {method:?}  input: {current}", i + 1, display_label(&d));
+            }
+        }
+        Command::Diagnose => {
+            println!("unbutton {} on {}\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+            #[cfg(windows)]
+            println!("{}", unbutton::windiag::report());
+            println!("\nDDC/CI monitors found by unbutton:");
+            match enumerate() {
+                Err(e) => println!("  none: {e}"),
+                Ok(displays) => {
+                    for (i, mut d) in displays.into_iter().enumerate() {
+                        let method = effective_method(requested, &d);
+                        println!("  {}: {}  (method: {method:?})", i + 1, display_label(&d));
+                        // 0x10 brightness, 0x60 standard input, 0xF4 LG input.
+                        for code in [0x10u8, 0x60, 0xF4] {
+                            match with_retry(|| Ok(d.handle.get_vcp_feature(code)?)) {
+                                Ok(v) => println!(
+                                    "      vcp 0x{code:02x}: value={} max={}",
+                                    v.value(),
+                                    v.maximum()
+                                ),
+                                Err(e) => println!("      vcp 0x{code:02x}: error: {e}"),
+                            }
+                        }
+                    }
+                }
             }
         }
         Command::Get => {

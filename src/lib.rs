@@ -8,6 +8,8 @@
 //! Shared by the `unbutton` CLI and the `unbutton-tray` app.
 
 pub mod lg;
+#[cfg(windows)]
+pub mod windiag;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
