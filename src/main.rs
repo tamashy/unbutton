@@ -1,0 +1,112 @@
+//! `unbutton` command-line tool. See lib.rs for how switching works.
+
+use std::path::PathBuf;
+use std::thread::sleep;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use ddc_hi::Ddc;
+use unbutton::*;
+
+#[derive(Parser)]
+#[command(version, about = "Switch monitor video inputs over DDC/CI")]
+struct Cli {
+    /// Monitor to use: its number from `list`, or part of its name.
+    /// Defaults to the config file's `display`, then to the first monitor.
+    #[arg(short, long, global = true)]
+    display: Option<String>,
+
+    /// How to switch inputs. Defaults to the config file's `method`, then `auto`.
+    #[arg(short, long, global = true, value_enum)]
+    method: Option<Method>,
+
+    /// Path to the config file (default: see `config-path`).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List monitors and their current input.
+    List,
+    /// Show the current input of a monitor.
+    Get,
+    /// Switch a monitor to an input: a name (dp1, dp2, hdmi1, hdmi2, usbc, ...)
+    /// or a raw value such as 0x1b or 27.
+    Set { input: String },
+    /// Show the inputs a monitor says it supports (from its capabilities string).
+    Inputs,
+    /// Print where the config file is read from.
+    ConfigPath,
+    /// Diagnostics: read (and optionally write) any VCP feature code.
+    #[command(hide = true)]
+    Vcp { code: String, value: Option<u16> },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config = load_config(cli.config.as_deref())?;
+    let selector = cli.display.as_deref().or(config.display.as_deref());
+    let requested = cli.method.or(config.method).unwrap_or_default();
+    let standard = input_table(Method::Standard, &config);
+
+    match cli.command {
+        Command::ConfigPath => match cli.config.or_else(default_config_path) {
+            Some(p) => println!("{}", p.display()),
+            None => bail!("no config directory on this system"),
+        },
+        Command::List => {
+            for (i, mut d) in enumerate()?.into_iter().enumerate() {
+                let method = effective_method(requested, &d);
+                // The current input is always read via the standard feature.
+                let current = describe_current(&mut d, &standard);
+                println!("{}: {}  method: {method:?}  input: {current}", i + 1, display_label(&d));
+            }
+        }
+        Command::Get => {
+            let mut d = select(enumerate()?, selector)?;
+            println!("{}", describe_current(&mut d, &standard));
+        }
+        Command::Set { input } => println!("{}", switch(&config, selector, requested, &input)?),
+        Command::Inputs => {
+            let mut d = select(enumerate()?, selector)?;
+            let method = effective_method(requested, &d);
+            let caps = with_retry(|| Ok(d.handle.capabilities()?))
+                .context("monitor did not return a capabilities string")?;
+            match caps.vcp_features.get(&VCP_INPUT_SOURCE) {
+                Some(desc) => {
+                    println!("{} reports these standard (0x60) inputs:", display_label(&d));
+                    for (value, name) in &desc.values {
+                        let ours = input_name(*value as u16, &standard);
+                        match name {
+                            Some(n) => println!("  {ours}  \"{n}\""),
+                            None => println!("  {ours}"),
+                        }
+                    }
+                }
+                None => println!("{} does not list input select (0x60).", display_label(&d)),
+            }
+            if method == Method::Lg {
+                println!("This monitor uses the LG method, so `set` takes these instead:");
+                for (name, value) in input_table(Method::Lg, &config) {
+                    println!("  {name} (0x{value:02x})");
+                }
+            }
+        }
+        Command::Vcp { code, value } => {
+            let code = u8::from_str_radix(code.trim_start_matches("0x"), 16).context("code must be hex")?;
+            let mut d = select(enumerate()?, selector)?;
+            if let Some(value) = value {
+                with_retry(|| Ok(d.handle.set_vcp_feature(code, value)?))?;
+                sleep(Duration::from_millis(200));
+            }
+            let v = with_retry(|| Ok(d.handle.get_vcp_feature(code)?))?;
+            println!("{}: vcp 0x{code:02x} = {v:?}", display_label(&d));
+        }
+    }
+    Ok(())
+}
