@@ -9,6 +9,8 @@
 
 pub mod lg;
 #[cfg(windows)]
+pub mod adl;
+#[cfg(windows)]
 pub mod windiag;
 
 use std::collections::BTreeMap;
@@ -156,6 +158,12 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
 /// there is often no EDID, only a name like "LG HDR 4K", so check that too.
 fn is_lg(d: &Display) -> bool {
     let i = &d.info;
+    // Windows' monitor API only says "Generic PnP Monitor", so ask the display
+    // configuration whether an external LG is connected.
+    #[cfg(windows)]
+    if i.backend == ddc_hi::Backend::WinApi && windiag::lg_monitor_present() {
+        return true;
+    }
     i.manufacturer_id.as_deref() == Some(LG_MANUFACTURER_ID)
         || [i.model_name.as_deref(), Some(i.id.as_str())]
             .into_iter()
@@ -282,10 +290,14 @@ pub fn describe_current(d: &mut Display, table: &BTreeMap<String, u16>) -> Strin
     }
 }
 
-pub fn set_input(d: &mut Display, method: Method, value: u16) -> Result<()> {
+/// Switch the input. Returns which route was used, for the status message.
+pub fn set_input(d: &mut Display, method: Method, value: u16) -> Result<String> {
     with_retry(|| match method {
         Method::Lg => lg::set_input(d, value),
-        _ => Ok(d.handle.set_vcp_feature(VCP_INPUT_SOURCE, value)?),
+        _ => {
+            d.handle.set_vcp_feature(VCP_INPUT_SOURCE, value)?;
+            Ok("standard input command".into())
+        }
     })
 }
 
@@ -304,14 +316,21 @@ pub fn enumerate() -> Result<Vec<Display>> {
 
 pub fn select(mut displays: Vec<Display>, selector: Option<&str>) -> Result<Display> {
     let Some(sel) = selector else {
+        // A laptop's own panel has no DDC/CI: prefer the first display that answers.
+        let pick = if displays.len() > 1 {
+            displays.iter_mut().position(|d| read_input(d).is_ok()).unwrap_or(0)
+        } else {
+            0
+        };
         if displays.len() > 1 {
             eprintln!(
-                "note: {} monitors found, using #1 ({}). Pick another with --display.",
+                "note: {} monitors found, using #{} ({}). Pick another with --display.",
                 displays.len(),
-                display_label(&displays[0])
+                pick + 1,
+                display_label(&displays[pick])
             );
         }
-        return Ok(displays.swap_remove(0));
+        return Ok(displays.swap_remove(pick));
     };
     if let Ok(n) = sel.parse::<usize>() {
         if n >= 1 && n <= displays.len() {
@@ -336,9 +355,10 @@ pub fn switch(config: &Config, selector: Option<&str>, requested: Method, input:
     let method = effective_method(requested, &d);
     let table = input_table(method, config);
     let value = parse_input(input, &table)?;
-    set_input(&mut d, method, value).with_context(|| format!("failed to switch {}", display_label(&d)))?;
+    let route = set_input(&mut d, method, value)
+        .with_context(|| format!("failed to switch {}", display_label(&d)))?;
     Ok(format!(
-        "{}: switched to {} ({:?} method)",
+        "{}: switched to {} ({:?} method, {route})",
         display_label(&d),
         input_name(value, &table),
         method

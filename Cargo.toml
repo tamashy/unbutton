@@ -1,6 +1,6 @@
 [package]
 name = "unbutton"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 
 [dependencies]
@@ -31,4 +31,5 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Devices_Display",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
 ] }

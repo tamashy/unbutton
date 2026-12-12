@@ -44,6 +44,18 @@ enum Command {
     ConfigPath,
     /// Print a hardware report (graphics, monitors, DDC replies) for troubleshooting.
     Diagnose,
+    /// Diagnostics (Windows + AMD): write a VCP code to the LG through the AMD driver.
+    /// Example: adl-vcp 10 38 --source 0x51   (brightness 38, standard host address)
+    #[command(hide = true)]
+    AdlVcp {
+        /// VCP code in hex, e.g. 10 for brightness.
+        code: String,
+        /// Value to write (decimal).
+        value: u16,
+        /// DDC/CI host address in hex: 0x51 is standard, 0x50 is what LG input switching needs.
+        #[arg(long, default_value = "0x51")]
+        source: String,
+    },
     /// Diagnostics: read (and optionally write) any VCP feature code.
     #[command(hide = true)]
     Vcp { code: String, value: Option<u16> },
@@ -72,7 +84,10 @@ fn main() -> Result<()> {
         Command::Diagnose => {
             println!("unbutton {} on {}\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
             #[cfg(windows)]
-            println!("{}", unbutton::windiag::report());
+            {
+                println!("{}", unbutton::windiag::report());
+                println!("{}", unbutton::adl::report());
+            }
             println!("\nDDC/CI monitors found by unbutton:");
             match enumerate() {
                 Err(e) => println!("  none: {e}"),
@@ -93,6 +108,20 @@ fn main() -> Result<()> {
                         }
                     }
                 }
+            }
+        }
+        Command::AdlVcp { code, value, source } => {
+            #[cfg(windows)]
+            {
+                let hex = |s: &str| u8::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16);
+                let code = hex(&code).context("code must be hex, e.g. 10")?;
+                let source = hex(&source).context("--source must be hex, e.g. 0x51")?;
+                println!("sent VCP 0x{code:02x} = {value} via {}", unbutton::adl::write_vcp(source, code, value)?);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (code, value, source);
+                bail!("adl-vcp only exists on Windows");
             }
         }
         Command::Get => {

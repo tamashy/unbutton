@@ -126,9 +126,25 @@ Platform support for LG mode:
 
 - **macOS** (Apple Silicon and Intel): yes, via a patched `ddc-macos` in `vendor/`.
 - **Linux**: yes, raw I2C via `/dev/i2c-*`.
-- **Windows**: yes on NVIDIA GPUs (pick the `[nvapi]` entry from `list` with
-  `-d nvapi`). Other GPUs go through the Windows Monitor API, which can't change
-  the host address, so it sends `0xf4` the standard way. That works on some LG models.
+- **Windows**: the Windows monitor API cannot send the host address LG needs, so
+  unbutton goes through the graphics driver instead: **AMD** graphics (via AMD's
+  driver, found automatically) and **NVIDIA** graphics (pick the `[nvapi]` entry
+  from `list` with `-d nvapi`). Intel graphics are not supported yet. Without a
+  supported driver, unbutton falls back to the Windows API, which works on some
+  LG models only. The result line says which route was used.
+
+### Windows troubleshooting
+
+Run `unbutton.exe diagnose` and read the report: it shows your graphics, which
+display is the laptop's own panel and which is the monitor, and what the AMD
+driver sees. If switching does nothing, try in this order:
+
+1. `unbutton.exe adl-vcp 10 38 --source 0x51` then `unbutton.exe vcp 10` and
+   `unbutton.exe adl-vcp 10 37 --source 0x51` (AMD only). This changes the
+   monitor's brightness by one step and back, so it is safe. If the value
+   changes, the AMD route reaches the monitor.
+2. Make sure the computer you are switching *to* is awake and on that input,
+   then `unbutton.exe set usbc` (or `dp1`, `hdmi1`, `hdmi2`).
 
 ## USB-C and other vendor-specific codes
 
