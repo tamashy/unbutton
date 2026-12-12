@@ -122,14 +122,32 @@ fn adapters(out: &mut String) {
     }
 }
 
-fn displays(out: &mut String) {
-    let _ = writeln!(out, "\nDisplays (from the Windows display configuration):");
+/// What Windows knows about one active display.
+#[derive(Debug, Clone)]
+pub struct DisplayIdentity {
+    /// "\\.\DISPLAY2".
+    pub gdi_name: String,
+    /// Human-readable connection, e.g. "HDMI [5]".
+    pub connection: String,
+    /// True for the laptop's own panel.
+    pub internal: bool,
+    /// Name from the monitor's EDID, empty if it has none.
+    pub name: String,
+    /// EDID maker id, e.g. "GSM" for LG. "X or Y" if the byte order is ambiguous.
+    pub maker: String,
+    pub maker_raw: u16,
+    pub product: u16,
+    pub device_path: String,
+    pub adapter_luid: String,
+}
+
+/// All active displays with their real identity, or an error text.
+pub fn displays() -> Result<Vec<DisplayIdentity>, String> {
     let (mut paths_len, mut modes_len) = (0u32, 0u32);
     // SAFETY: out-pointers are valid for the call.
     let rc = unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len) };
     if rc != 0 {
-        let _ = writeln!(out, "  GetDisplayConfigBufferSizes failed: error {rc}");
-        return;
+        return Err(format!("GetDisplayConfigBufferSizes failed: error {rc}"));
     }
     let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = vec![unsafe { std::mem::zeroed() }; paths_len as usize];
     let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = vec![unsafe { std::mem::zeroed() }; modes_len as usize];
@@ -145,11 +163,11 @@ fn displays(out: &mut String) {
         )
     };
     if rc != 0 {
-        let _ = writeln!(out, "  QueryDisplayConfig failed: error {rc}");
-        return;
+        return Err(format!("QueryDisplayConfig failed: error {rc}"));
     }
 
-    for (n, path) in paths.iter().take(paths_len as usize).enumerate() {
+    let mut result = Vec::new();
+    for path in paths.iter().take(paths_len as usize) {
         let mut source: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { std::mem::zeroed() };
         source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
         source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
@@ -166,37 +184,56 @@ fn displays(out: &mut String) {
         // SAFETY: as above.
         let target_ok = unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } == 0;
 
-        let _ = writeln!(out, "  #{}:", n + 1);
-        let _ = writeln!(
-            out,
-            "    Windows name:  {}",
-            if source_ok { from_wide(&source.viewGdiDeviceName) } else { "?".into() }
-        );
-        let _ = writeln!(
-            out,
-            "    Connection:    {}",
-            output_technology(path.targetInfo.outputTechnology)
-        );
-        if target_ok {
-            let name = from_wide(&target.monitorFriendlyDeviceName);
-            let _ = writeln!(
-                out,
-                "    Monitor:       {}",
-                if name.is_empty() { "(no name in EDID)" } else { &name }
-            );
-            let _ = writeln!(
-                out,
-                "    EDID maker:    {} (raw 0x{:04x})  product 0x{:04x}",
-                manufacturer(target.edidManufactureId),
-                target.edidManufactureId,
-                target.edidProductCodeId
-            );
-            let _ = writeln!(out, "    Device path:   {}", from_wide(&target.monitorDevicePath));
-        } else {
-            let _ = writeln!(out, "    (could not read the monitor's EDID name)");
-        }
         let luid = path.targetInfo.adapterId;
-        let _ = writeln!(out, "    Adapter LUID:  {:08x}:{:08x}", luid.HighPart as u32, luid.LowPart);
+        result.push(DisplayIdentity {
+            gdi_name: if source_ok { from_wide(&source.viewGdiDeviceName) } else { "?".into() },
+            connection: output_technology(path.targetInfo.outputTechnology),
+            internal: path.targetInfo.outputTechnology as u32 == 0x8000_0000
+                || path.targetInfo.outputTechnology == 6
+                || path.targetInfo.outputTechnology == 11,
+            name: if target_ok { from_wide(&target.monitorFriendlyDeviceName) } else { String::new() },
+            maker: if target_ok { manufacturer(target.edidManufactureId) } else { "?".into() },
+            maker_raw: if target_ok { target.edidManufactureId } else { 0 },
+            product: if target_ok { target.edidProductCodeId } else { 0 },
+            device_path: if target_ok { from_wide(&target.monitorDevicePath) } else { String::new() },
+            adapter_luid: format!("{:08x}:{:08x}", luid.HighPart as u32, luid.LowPart),
+        });
+    }
+    Ok(result)
+}
+
+/// Is an external LG monitor (EDID maker GSM) connected?
+pub fn lg_monitor_present() -> bool {
+    displays()
+        .map(|list| list.iter().any(|d| !d.internal && d.maker.contains("GSM")))
+        .unwrap_or(false)
+}
+
+fn display_section(out: &mut String) {
+    let _ = writeln!(out, "\nDisplays (from the Windows display configuration):");
+    match displays() {
+        Err(e) => {
+            let _ = writeln!(out, "  {e}");
+        }
+        Ok(list) => {
+            for (n, d) in list.iter().enumerate() {
+                let _ = writeln!(out, "  #{}:", n + 1);
+                let _ = writeln!(out, "    Windows name:  {}", d.gdi_name);
+                let _ = writeln!(out, "    Connection:    {}", d.connection);
+                let _ = writeln!(
+                    out,
+                    "    Monitor:       {}",
+                    if d.name.is_empty() { "(no name in EDID)" } else { &d.name }
+                );
+                let _ = writeln!(
+                    out,
+                    "    EDID maker:    {} (raw 0x{:04x})  product 0x{:04x}",
+                    d.maker, d.maker_raw, d.product
+                );
+                let _ = writeln!(out, "    Device path:   {}", d.device_path);
+                let _ = writeln!(out, "    Adapter LUID:  {}", d.adapter_luid);
+            }
+        }
     }
 }
 
@@ -220,7 +257,7 @@ pub fn report() -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Windows hardware report\n");
     adapters(&mut out);
-    displays(&mut out);
+    display_section(&mut out);
     vendor_libraries(&mut out);
     out
 }

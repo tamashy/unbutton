@@ -64,6 +64,16 @@ pub fn set_input(d: &mut Display, value: u16) -> Result<()> {
                 ddc.inner_mut(),
                 &set_vcp_packet(LG_SOURCE_ADDRESS, VCP_LG_INPUT, value),
             )?,
+            // Windows with an AMD GPU: send the raw packet through AMD's driver,
+            // which (unlike the Windows monitor API) allows host address 0x50.
+            #[cfg(windows)]
+            Handle::WinApi(monitor) => match crate::adl::set_lg_input(value)? {
+                Some(_) => {}
+                None => {
+                    use ddc_hi::Ddc;
+                    monitor.set_vcp_feature(VCP_LG_INPUT, value)?
+                }
+            },
             // The Windows Monitor Configuration API cannot change the source
             // address. Sending 0xF4 the standard way works on some LG models.
             #[allow(unreachable_patterns)]

@@ -72,7 +72,10 @@ fn main() -> Result<()> {
         Command::Diagnose => {
             println!("unbutton {} on {}\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
             #[cfg(windows)]
-            println!("{}", unbutton::windiag::report());
+            {
+                println!("{}", unbutton::windiag::report());
+                println!("{}", unbutton::adl::report());
+            }
             println!("\nDDC/CI monitors found by unbutton:");
             match enumerate() {
                 Err(e) => println!("  none: {e}"),
