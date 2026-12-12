@@ -2239,6 +2239,7 @@ dependencies = [
  "tao",
  "toml",
  "tray-icon",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
