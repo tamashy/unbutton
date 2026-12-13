@@ -67,6 +67,8 @@ notification area (Windows) or the system tray (Linux). Its menu shows:
 
 - the monitor it controls, or the result of the last switch
 - one item per input, with its hotkey
+- **Brightness**, **Volume** and **Screen** submenus: step up or down, jump to
+  0 / 25 / 50 / 75 / 100 %, mute, turn the screen off or wake it
 - **Start at login**: launch it automatically from now on
 - **Edit config…**: creates the config file if needed and opens it
 - **Reload config**: apply hotkey changes (other settings apply on the next switch)
@@ -81,8 +83,19 @@ Default hotkeys, the same on every OS:
 | Ctrl+Alt+3 (⌃⌥3) | HDMI-2 |
 | Ctrl+Alt+4 (⌃⌥4) | DisplayPort |
 
-Change them in the `[hotkeys]` section of the config. The menu follows the
-order of that section. On macOS the hotkeys need no Accessibility permission.
+Brightness, volume and mute have hotkeys too. Each press moves 10 %
+(`step` in the config changes that):
+
+| Hotkey | Action |
+| --- | --- |
+| Ctrl+Alt+= / Ctrl+Alt+- | brightness up / down |
+| Ctrl+Alt+Shift+= / Ctrl+Alt+Shift+- | volume up / down |
+| Ctrl+Alt+0 | mute / unmute |
+
+Turning the screen off has no default hotkey; bind `screen-off` and `screen-on`
+if you want one. Change any of these in the `[hotkeys]` section of the config.
+The menu follows the order of that section. If you press a key several times
+while the monitor is busy, the presses are merged into one bigger step. On macOS the hotkeys need no Accessibility permission.
 Started from a terminal, the tray app also prints its status lines there.
 
 ## Command-line usage
@@ -98,6 +111,26 @@ unbutton set 0x1b          # raw value, for codes without a name
 unbutton -d 2 set hdmi2    # second monitor from `list`
 unbutton -d dell set dp1   # monitor whose name contains "dell"
 ```
+
+### Brightness, volume, power
+
+```sh
+unbutton brightness        # show it
+unbutton brightness 60     # set 60 %
+unbutton brightness +10    # step up (also -10)
+unbutton volume 25         # speaker volume, same arguments
+unbutton mute              # toggle; `mute on` / `mute off` to be explicit
+unbutton power standby     # screen off, monitor keeps listening
+unbutton power on          # wake it
+unbutton power off         # full power-off: some monitors then ignore
+                           # everything except their own button
+```
+
+These use the standard DDC/CI commands on every platform, so they do not need
+the LG route described below. Volume only does something on monitors with
+speakers or a headphone jack. Some monitors do not answer DDC/CI while in
+standby, so `power on` may not wake them: use the monitor's button or the
+input signal then.
 
 Built-in names (standard method): `dp1`=0x0f, `dp2`=0x10, `hdmi1`=0x11, `hdmi2`=0x12,
 `usbc`=0x1b, `vga1`/`vga2`, `dvi1`/`dvi2`. Dashes, underscores and case are
@@ -176,6 +209,13 @@ usbc  = "ctrl+alt+1"
 hdmi1 = "ctrl+alt+2"
 hdmi2 = "ctrl+alt+3"
 dp1   = "ctrl+alt+4"
+# Actions use these defaults unless listed here; "" turns one off.
+# brightness-up = "ctrl+alt+="    brightness-down = "ctrl+alt+-"
+# volume-up = "ctrl+alt+shift+="  volume-down = "ctrl+alt+shift+-"
+# mute = "ctrl+alt+0"             screen-off = ""    screen-on = ""
+
+# Percent per brightness / volume hotkey press.
+step = 10
 
 # Your own names. Values are for the method in use:
 # LG method: dp1 0xd0, usbc 0xd1, hdmi1 0x90, hdmi2 0x91

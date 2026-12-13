@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ddc_hi::Ddc;
+use unbutton::controls::{self, Change, Level, Power};
 use unbutton::*;
 
 #[derive(Parser)]
@@ -38,6 +39,26 @@ enum Command {
     /// Switch a monitor to an input: a name (dp1, dp2, hdmi1, hdmi2, usbc, ...)
     /// or a raw value such as 0x1b or 27.
     Set { input: String },
+    /// Show or change brightness: `brightness` shows it, `brightness 60` sets
+    /// it to 60%, `brightness +10` / `brightness -10` step it.
+    Brightness {
+        #[arg(allow_hyphen_values = true)]
+        change: Option<Change>,
+    },
+    /// Show or change speaker volume (same arguments as `brightness`).
+    Volume {
+        #[arg(allow_hyphen_values = true)]
+        change: Option<Change>,
+    },
+    /// Mute the speakers (`on`), unmute them (`off`), or toggle with no argument.
+    Mute { state: Option<String> },
+    /// Power: `standby` turns the screen off but leaves the monitor listening,
+    /// `on` wakes it. `off` powers it down fully, and some monitors then ignore
+    /// everything except their own button.
+    Power {
+        #[arg(value_enum)]
+        state: Power,
+    },
     /// Show the inputs a monitor says it supports (from its capabilities string).
     Inputs,
     /// Print where the config file is read from.
@@ -59,6 +80,18 @@ enum Command {
     /// Diagnostics: read (and optionally write) any VCP feature code.
     #[command(hide = true)]
     Vcp { code: String, value: Option<u16> },
+}
+
+/// Show a level, or change it and show the result.
+fn level_command(selector: Option<&str>, level: Level, change: Option<Change>) -> Result<()> {
+    match change {
+        Some(c) => println!("{}", controls::adjust(selector, level, c)?),
+        None => controls::with_monitor(selector, |d| {
+            println!("{} {}%", level.label(), controls::read_level(d, level)?);
+            Ok(())
+        })?,
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -129,6 +162,13 @@ fn main() -> Result<()> {
             println!("{}", describe_current(&mut d, &standard));
         }
         Command::Set { input } => println!("{}", switch(&config, selector, requested, &input)?),
+        Command::Brightness { change } => level_command(selector, Level::Brightness, change)?,
+        Command::Volume { change } => level_command(selector, Level::Volume, change)?,
+        Command::Mute { state } => {
+            let state = state.as_deref().map(controls::parse_toggle).transpose()?;
+            println!("{}", controls::mute(selector, state)?);
+        }
+        Command::Power { state } => println!("{}", controls::power(selector, state)?),
         Command::Inputs => {
             let mut d = select(enumerate()?, selector)?;
             let method = effective_method(requested, &d);
