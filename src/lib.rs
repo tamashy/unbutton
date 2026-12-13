@@ -7,6 +7,7 @@
 //!
 //! Shared by the `unbutton` CLI and the `unbutton-tray` app.
 
+pub mod controls;
 pub mod lg;
 #[cfg(windows)]
 pub mod adl;
@@ -61,6 +62,16 @@ pub const DEFAULT_HOTKEYS: &[(&str, &str)] = &[
     ("dp1", "ctrl+alt+4"),
 ];
 
+/// What a hotkey does: switch to an input, or run an action.
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+pub enum Target {
+    Input(String),
+    Action(controls::Action),
+}
+
+/// How many percent a brightness or volume hotkey moves, unless the config says.
+pub const DEFAULT_STEP: u8 = 10;
+
 /// Written by the tray app's "Edit config" when no config exists yet.
 pub const CONFIG_TEMPLATE: &str = r#"# unbutton config
 
@@ -78,6 +89,18 @@ usbc  = "ctrl+alt+1"
 hdmi1 = "ctrl+alt+2"
 hdmi2 = "ctrl+alt+3"
 dp1   = "ctrl+alt+4"
+
+# Actions. Any not listed here use the default below; "" turns one off.
+# brightness-up   = "ctrl+alt+="
+# brightness-down = "ctrl+alt+-"
+# volume-up       = "ctrl+alt+shift+="
+# volume-down     = "ctrl+alt+shift+-"
+# mute            = "ctrl+alt+0"
+# screen-off      = ""    # standby; no hotkey by default
+# screen-on       = ""
+
+# Percent that one brightness or volume hotkey press moves.
+# step = 10
 
 # Your own input names or code overrides (values are for the method in use).
 # LG method:      dp1 0xd0, usbc 0xd1, hdmi1 0x90, hdmi2 0x91
@@ -108,23 +131,48 @@ pub struct Config {
     /// Input name -> value. Merged over the built-in names of the active method.
     #[serde(default)]
     pub inputs: BTreeMap<String, u16>,
-    /// Input name -> global hotkey, for the tray app. Order is kept for the menu.
+    /// Input or action name -> global hotkey, for the tray app. Order is kept for the menu.
     pub hotkeys: Option<toml::Table>,
+    /// Percent per brightness / volume hotkey press (default 10).
+    pub step: Option<u8>,
 }
 
 impl Config {
-    /// (input, hotkey) pairs in config order, or the defaults.
-    pub fn hotkeys(&self) -> Vec<(String, String)> {
-        match &self.hotkeys {
+    /// Hotkeys in config order, with the defaults for anything not mentioned.
+    /// An empty string switches a hotkey off. An action's default is skipped
+    /// when its keys are already taken by another entry.
+    pub fn hotkeys(&self) -> Vec<(Target, String)> {
+        let mut out: Vec<(Target, String)> = match &self.hotkeys {
             Some(t) => t
                 .iter()
-                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .filter_map(|(k, v)| {
+                    let keys = v.as_str()?.to_string();
+                    let target = match controls::Action::from_config_name(k) {
+                        Some(a) => Target::Action(a),
+                        None => Target::Input(k.clone()),
+                    };
+                    Some((target, keys))
+                })
                 .collect(),
             None => DEFAULT_HOTKEYS
                 .iter()
-                .map(|&(i, k)| (i.to_string(), k.to_string()))
+                .map(|&(i, k)| (Target::Input(i.to_string()), k.to_string()))
                 .collect(),
+        };
+        for action in controls::Action::ALL {
+            let keys = action.default_hotkey();
+            let mentioned = out.iter().any(|(t, _)| *t == Target::Action(action));
+            let taken = out.iter().any(|(_, k)| k.trim().eq_ignore_ascii_case(keys));
+            if !mentioned && !keys.is_empty() && !taken {
+                out.push((Target::Action(action), keys.to_string()));
+            }
         }
+        out
+    }
+
+    /// Percent moved per brightness / volume hotkey press.
+    pub fn step(&self) -> u8 {
+        self.step.unwrap_or(DEFAULT_STEP).clamp(1, 100)
     }
 }
 
@@ -426,13 +474,47 @@ mod tests {
     #[test]
     fn template_parses_and_keeps_hotkey_order() {
         let c: Config = toml::from_str(CONFIG_TEMPLATE).unwrap();
-        let keys: Vec<String> = c.hotkeys().into_iter().map(|(i, _)| i).collect();
-        assert_eq!(keys, ["usbc", "hdmi1", "hdmi2", "dp1"]);
+        let inputs: Vec<String> = c
+            .hotkeys()
+            .into_iter()
+            .filter_map(|(t, _)| match t {
+                Target::Input(i) => Some(i),
+                Target::Action(_) => None,
+            })
+            .collect();
+        assert_eq!(inputs, ["usbc", "hdmi1", "hdmi2", "dp1"]);
     }
 
     #[test]
     fn default_hotkeys_when_unset() {
-        assert_eq!(Config::default().hotkeys().len(), DEFAULT_HOTKEYS.len());
+        let keys = Config::default().hotkeys();
+        let defaults = controls::Action::ALL.iter().filter(|a| !a.default_hotkey().is_empty()).count();
+        assert_eq!(keys.len(), DEFAULT_HOTKEYS.len() + defaults);
+    }
+
+    #[test]
+    fn config_can_rebind_and_disable_actions() {
+        let c: Config = toml::from_str("[hotkeys]\nmute = \"\"\nbrightness-up = \"ctrl+alt+b\"\nusbc = \"ctrl+alt+0\"\n").unwrap();
+        let keys = c.hotkeys();
+        let get = |a| keys.iter().find(|(t, _)| *t == Target::Action(a)).map(|(_, k)| k.as_str());
+        assert_eq!(get(controls::Action::Mute), Some(""));
+        assert_eq!(get(controls::Action::BrightnessUp), Some("ctrl+alt+b"));
+        // The default brightness-down is still added.
+        assert_eq!(get(controls::Action::BrightnessDown), Some("ctrl+alt+-"));
+    }
+
+    #[test]
+    fn default_action_hotkey_yields_to_a_taken_key() {
+        // mute's default is ctrl+alt+0; here an input already uses it.
+        let c: Config = toml::from_str("[hotkeys]\nusbc = \"Ctrl+Alt+0\"\n").unwrap();
+        assert!(!c.hotkeys().iter().any(|(t, _)| *t == Target::Action(controls::Action::Mute)));
+    }
+
+    #[test]
+    fn step_is_clamped() {
+        assert_eq!(Config::default().step(), 10);
+        let c: Config = toml::from_str("step = 0").unwrap();
+        assert_eq!(c.step(), 1);
     }
 
     #[test]

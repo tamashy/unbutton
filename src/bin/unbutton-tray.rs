@@ -16,10 +16,11 @@ use anyhow::{Context, Result};
 use auto_launch::AutoLaunch;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use unbutton::controls::{self, Action, Change, Level, Power};
 use unbutton::*;
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 const APP_NAME: &str = "unbutton";
@@ -28,6 +29,11 @@ const ID_RELOAD: &str = "reload-config";
 const ID_AUTOSTART: &str = "autostart";
 const ID_QUIT: &str = "quit";
 const INPUT_PREFIX: &str = "input:";
+const ACTION_PREFIX: &str = "action:";
+/// "set:brightness:50" / "set:volume:25": menu presets.
+const SET_PREFIX: &str = "set:";
+/// Preset percentages in the Brightness and Volume submenus.
+const PRESETS: [u8; 5] = [0, 25, 50, 75, 100];
 
 enum UserEvent {
     Menu(MenuEvent),
@@ -36,10 +42,30 @@ enum UserEvent {
     Status(String),
 }
 
+#[derive(Debug, PartialEq)]
 enum Job {
     /// Find the monitor and report which one will be controlled.
     Probe,
     Switch(String),
+    Level(Level, Change),
+    ToggleMute,
+    Power(Power),
+}
+
+/// Fold queued jobs that would only repeat each other: while the monitor is
+/// busy, ten quick presses of "brighter" become one +100 step, and only the
+/// last of several input switches matters. Order between different kinds is kept.
+fn coalesce(jobs: Vec<Job>) -> Vec<Job> {
+    let mut out: Vec<Job> = Vec::new();
+    for job in jobs {
+        match (out.last_mut(), &job) {
+            (Some(Job::Switch(prev)), Job::Switch(next)) => *prev = next.clone(),
+            (Some(Job::Level(l, prev)), Job::Level(l2, next)) if l == l2 => *prev = prev.then(*next),
+            (Some(Job::Power(prev)), Job::Power(next)) => *prev = *next,
+            _ => out.push(job),
+        }
+    }
+    out
 }
 
 const USAGE: &str = "unbutton-tray: tray / menu bar app that switches the monitor input with hotkeys
@@ -132,7 +158,8 @@ fn run() -> Result<()> {
         ui: None,
         hotkey_manager,
         hotkeys: Vec::new(),
-        hotkey_inputs: HashMap::new(),
+        hotkey_targets: HashMap::new(),
+        step: DEFAULT_STEP,
         autostart,
         jobs,
     };
@@ -149,8 +176,8 @@ fn run() -> Result<()> {
                 }
             }
             Event::UserEvent(UserEvent::HotKey(e)) if e.state == HotKeyState::Pressed => {
-                if let Some(input) = app.hotkey_inputs.get(&e.id).cloned() {
-                    app.switch(input);
+                if let Some(target) = app.hotkey_targets.get(&e.id).cloned() {
+                    app.run_target(target);
                 }
             }
             Event::UserEvent(UserEvent::Status(s)) => app.set_status(&s),
@@ -164,17 +191,20 @@ fn run() -> Result<()> {
 fn spawn_worker(proxy: EventLoopProxy<UserEvent>) -> mpsc::Sender<Job> {
     let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
-        while let Ok(mut job) = rx.recv() {
-            // Several hotkey presses while busy: only the last one matters.
+        while let Ok(first) = rx.recv() {
+            // Presses that piled up while busy are merged, not all replayed.
+            let mut batch = vec![first];
             while let Ok(next) = rx.try_recv() {
-                job = next;
+                batch.push(next);
             }
-            let status = match run_job(job) {
-                Ok(s) => s,
-                Err(e) => format!("Error: {e:#}"),
-            };
-            if proxy.send_event(UserEvent::Status(status)).is_err() {
-                break; // event loop gone
+            for job in coalesce(batch) {
+                let status = match run_job(job) {
+                    Ok(s) => s,
+                    Err(e) => format!("Error: {e:#}"),
+                };
+                if proxy.send_event(UserEvent::Status(status)).is_err() {
+                    return; // event loop gone
+                }
             }
         }
     });
@@ -192,6 +222,9 @@ fn run_job(job: Job) -> Result<String> {
             let method = effective_method(requested, &d);
             Ok(format!("Monitor: {} ({method:?} method)", display_label(&d)))
         }
+        Job::Level(level, change) => controls::adjust(selector, level, change),
+        Job::ToggleMute => controls::mute(selector, None),
+        Job::Power(power) => controls::power(selector, power),
         Job::Switch(input) => switch(&config, selector, requested, &input).map(|s| {
             // Keep the status short: "LG HDR 4K [macos]: switched to ..." -> "Switched to ...".
             match s.split_once(": switched to ") {
@@ -212,7 +245,9 @@ struct App {
     ui: Option<Ui>,
     hotkey_manager: GlobalHotKeyManager,
     hotkeys: Vec<HotKey>,
-    hotkey_inputs: HashMap<u32, String>,
+    hotkey_targets: HashMap<u32, Target>,
+    /// Percent per brightness / volume hotkey press.
+    step: u8,
     autostart: Option<AutoLaunch>,
     jobs: mpsc::Sender<Job>,
 }
@@ -242,37 +277,77 @@ impl App {
 
         let _ = self.hotkey_manager.unregister_all(&self.hotkeys);
         self.hotkeys.clear();
-        self.hotkey_inputs.clear();
+        self.hotkey_targets.clear();
+        self.step = config.step();
+
+        // Register every hotkey first; the menu then shows the ones that took.
+        let mut shortcuts: HashMap<Target, String> = HashMap::new();
+        let mut inputs: Vec<String> = Vec::new();
+        for (target, keys) in config.hotkeys() {
+            if let Target::Input(name) = &target {
+                inputs.push(name.clone());
+            }
+            if keys.trim().is_empty() {
+                continue;
+            }
+            match keys.parse::<HotKey>() {
+                Ok(hk) => match self.hotkey_manager.register(hk) {
+                    Ok(()) => {
+                        self.hotkeys.push(hk);
+                        self.hotkey_targets.insert(hk.id(), target.clone());
+                        shortcuts.insert(target, keys);
+                    }
+                    Err(e) => problems.push(format!("Hotkey {keys} unavailable: {e}")),
+                },
+                Err(e) => problems.push(format!("Bad hotkey '{keys}': {e}")),
+            }
+        }
+        // Show the shortcut in the label rather than as a menu accelerator,
+        // so it reads the same on every platform.
+        let labelled = |text: &str, target: &Target| match shortcuts.get(target) {
+            Some(k) => format!("{text}\t{}", pretty_keys(k)),
+            None => text.to_string(),
+        };
+        let action_item = |a: Action| {
+            MenuItem::with_id(
+                format!("{ACTION_PREFIX}{}", a.config_name()),
+                labelled(a.label(), &Target::Action(a)),
+                true,
+                None,
+            )
+        };
 
         let menu = Menu::new();
         let status = MenuItem::new("Looking for monitor…", false, None);
         let _ = menu.append(&status);
         let _ = menu.append(&PredefinedMenuItem::separator());
 
-        for (input, keys) in config.hotkeys() {
-            let mut shortcut = None;
-            if !keys.trim().is_empty() {
-                match keys.parse::<HotKey>() {
-                    Ok(hk) => match self.hotkey_manager.register(hk) {
-                        Ok(()) => {
-                            self.hotkeys.push(hk);
-                            self.hotkey_inputs.insert(hk.id(), input.clone());
-                            shortcut = Some(keys.clone());
-                        }
-                        Err(e) => problems.push(format!("Hotkey {keys} unavailable: {e}")),
-                    },
-                    Err(e) => problems.push(format!("Bad hotkey '{keys}': {e}")),
-                }
-            }
-            // Show the shortcut in the label rather than as a menu accelerator,
-            // so it reads the same on every platform.
-            let label = match shortcut {
-                Some(k) => format!("{}\t{}", pretty_name(&input), pretty_keys(&k)),
-                None => pretty_name(&input),
-            };
-            let item = MenuItem::with_id(format!("{INPUT_PREFIX}{input}"), label, true, None);
-            let _ = menu.append(&item);
+        for input in inputs {
+            let label = labelled(&pretty_name(&input), &Target::Input(input.clone()));
+            let _ = menu.append(&MenuItem::with_id(format!("{INPUT_PREFIX}{input}"), label, true, None));
         }
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        // One submenu per setting: step actions, then fixed presets.
+        let brightness = Submenu::new("Brightness", true);
+        let _ = brightness.append(&action_item(Action::BrightnessUp));
+        let _ = brightness.append(&action_item(Action::BrightnessDown));
+        let _ = brightness.append(&PredefinedMenuItem::separator());
+        append_presets(&brightness, "brightness");
+        let _ = menu.append(&brightness);
+
+        let volume = Submenu::new("Volume", true);
+        let _ = volume.append(&action_item(Action::VolumeUp));
+        let _ = volume.append(&action_item(Action::VolumeDown));
+        let _ = volume.append(&action_item(Action::Mute));
+        let _ = volume.append(&PredefinedMenuItem::separator());
+        append_presets(&volume, "volume");
+        let _ = menu.append(&volume);
+
+        let screen = Submenu::new("Screen", true);
+        let _ = screen.append(&action_item(Action::ScreenOff));
+        let _ = screen.append(&action_item(Action::ScreenOn));
+        let _ = menu.append(&screen);
 
         let _ = menu.append(&PredefinedMenuItem::separator());
         let autostart_on = self.autostart.as_ref().and_then(|a| a.is_enabled().ok()).unwrap_or(false);
@@ -287,6 +362,7 @@ impl App {
         let _ = menu.append(&MenuItem::with_id(ID_EDIT, "Edit config…", true, None));
         let _ = menu.append(&MenuItem::with_id(ID_RELOAD, "Reload config", true, None));
         let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&MenuItem::new(format!("unbutton {}", env!("CARGO_PKG_VERSION")), false, None));
         let _ = menu.append(&MenuItem::with_id(ID_QUIT, "Quit", true, None));
 
         if let Some(tray) = &self.tray {
@@ -304,6 +380,33 @@ impl App {
     fn switch(&mut self, input: String) {
         self.set_status(&format!("Switching to {}…", pretty_name(&input)));
         let _ = self.jobs.send(Job::Switch(input));
+    }
+
+    fn run_target(&mut self, target: Target) {
+        match target {
+            Target::Input(input) => self.switch(input),
+            Target::Action(action) => self.run_action(action),
+        }
+    }
+
+    fn run_action(&mut self, action: Action) {
+        let step = self.step as i16;
+        let job = match action {
+            Action::BrightnessUp => Job::Level(Level::Brightness, Change::By(step)),
+            Action::BrightnessDown => Job::Level(Level::Brightness, Change::By(-step)),
+            Action::VolumeUp => Job::Level(Level::Volume, Change::By(step)),
+            Action::VolumeDown => Job::Level(Level::Volume, Change::By(-step)),
+            Action::Mute => Job::ToggleMute,
+            Action::ScreenOff => Job::Power(Power::Standby),
+            Action::ScreenOn => Job::Power(Power::On),
+        };
+        self.run_job(job);
+    }
+
+    fn run_job(&mut self, job: Job) {
+        // Instant feedback: DDC calls take a moment.
+        self.set_status(&format!("{}…", job_label(&job)));
+        let _ = self.jobs.send(job);
     }
 
     fn set_status(&self, text: &str) {
@@ -327,6 +430,14 @@ impl App {
     fn on_menu(&mut self, id: &str) -> bool {
         if let Some(input) = id.strip_prefix(INPUT_PREFIX) {
             self.switch(input.to_string());
+            return false;
+        }
+        if let Some(action) = id.strip_prefix(ACTION_PREFIX).and_then(Action::from_config_name) {
+            self.run_action(action);
+            return false;
+        }
+        if let Some((level, percent)) = id.strip_prefix(SET_PREFIX).and_then(parse_preset) {
+            self.run_job(Job::Level(level, Change::Set(percent)));
             return false;
         }
         match id {
@@ -353,6 +464,37 @@ impl App {
             _ => {}
         }
         false
+    }
+}
+
+/// Add "0%", "25%", ... items that set a level directly.
+fn append_presets(menu: &Submenu, level: &str) {
+    for p in PRESETS {
+        let _ = menu.append(&MenuItem::with_id(format!("{SET_PREFIX}{level}:{p}"), format!("{p}%"), true, None));
+    }
+}
+
+/// "brightness:50" -> (Brightness, 50).
+fn parse_preset(rest: &str) -> Option<(Level, u8)> {
+    let (level, percent) = rest.split_once(':')?;
+    let level = match level {
+        "brightness" => Level::Brightness,
+        "volume" => Level::Volume,
+        _ => return None,
+    };
+    Some((level, percent.parse().ok().filter(|p| *p <= 100)?))
+}
+
+/// What the status line says while a job is running.
+fn job_label(job: &Job) -> String {
+    match job {
+        Job::Probe => "Looking for monitor".into(),
+        Job::Switch(input) => format!("Switching to {}", pretty_name(input)),
+        Job::Level(level, Change::Set(p)) => format!("Setting {} to {p}%", level.label().to_lowercase()),
+        Job::Level(level, Change::By(d)) if *d >= 0 => format!("{} +{d}", level.label()),
+        Job::Level(level, Change::By(d)) => format!("{} {d}", level.label()),
+        Job::ToggleMute => "Toggling mute".into(),
+        Job::Power(power) => power.label().to_string(),
     }
 }
 
@@ -471,6 +613,45 @@ mod tests {
     #[test]
     fn icon_builds() {
         make_icon();
+    }
+
+    #[test]
+    fn busy_worker_merges_repeated_jobs() {
+        use Change::*;
+        let merged = coalesce(vec![
+            Job::Switch("usbc".into()),
+            Job::Switch("hdmi1".into()),
+            Job::Level(Level::Brightness, By(10)),
+            Job::Level(Level::Brightness, By(10)),
+            Job::Level(Level::Volume, By(-10)),
+            Job::Level(Level::Brightness, Set(30)),
+            Job::Level(Level::Brightness, By(10)),
+            Job::ToggleMute,
+            Job::ToggleMute,
+            Job::Power(Power::Standby),
+            Job::Power(Power::On),
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                Job::Switch("hdmi1".into()),
+                Job::Level(Level::Brightness, By(20)),
+                Job::Level(Level::Volume, By(-10)),
+                Job::Level(Level::Brightness, Set(40)),
+                // Toggling twice is two real toggles: not merged.
+                Job::ToggleMute,
+                Job::ToggleMute,
+                Job::Power(Power::On),
+            ]
+        );
+    }
+
+    #[test]
+    fn presets_parse() {
+        assert_eq!(parse_preset("brightness:50"), Some((Level::Brightness, 50)));
+        assert_eq!(parse_preset("volume:0"), Some((Level::Volume, 0)));
+        assert_eq!(parse_preset("volume:101"), None);
+        assert_eq!(parse_preset("contrast:5"), None);
     }
 
     #[test]
